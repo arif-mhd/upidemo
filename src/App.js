@@ -5,7 +5,9 @@ import Papa from 'papaparse';
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 import Fuzzysort from 'fuzzysort';
-
+import TestAnalyzer from './TestAnalyzer';
+import './App.css';
+import geminiService from './services/geminiService';
 
 // Use matching CDN version
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js`;
@@ -22,6 +24,10 @@ function App() {
     razorpay: [],
     directUpi: []
   });
+
+  // Add these with your other state variables
+const [aiProcessing, setAiProcessing] = useState(false);
+const [aiMatches, setAiMatches] = useState([]);
   
   const [reconciliationResults, setReconciliationResults] = useState(null);
   const [manualMatches, setManualMatches] = useState([]);
@@ -380,8 +386,7 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
   return suggestionsMap;
 };
 
-
-  const performReconciliation = () => {
+const performReconciliation = () => {
   if (!parsedData.bank.length || !parsedData.razorpay.length || !parsedData.directUpi.length) {
     alert('Please upload all three files first!');
     return;
@@ -441,39 +446,73 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
         else if (description.includes('RAZORPAY') || description.includes('NEFT-RAZORPAY')) {
           console.log('  → Trying Razorpay match...');
           
-          // Try exact match first
+          // ✅ IMPROVED: Try exact match with better tolerance
           const exactRazorpayMatch = parsedData.razorpay.find(rp => {
             const netAmount = normalizeAmount(rp['Net Amount (INR)']);
             const settlementUTR = rp['Settlement UTR'];
+            
+            // ✅ NEW: Allow ±₹2 tolerance for rounding issues
+            const amountDiff = Math.abs(netAmount - depositAmount);
+            const amountMatch = amountDiff <= 2.0;
+            
+            const utrMatch = settlementUTR && (
+              refNo.includes(settlementUTR) || 
+              description.includes(settlementUTR)
+            );
+            
             return (
               rp['Status'] === 'captured' &&
-              Math.abs(netAmount - depositAmount) < 0.01 &&
-              (refNo.includes(settlementUTR) || description.includes(settlementUTR))
+              amountMatch &&
+              utrMatch
             );
           });
 
           if (exactRazorpayMatch) {
-            console.log('  ✓ Exact Razorpay match found');
+            console.log('  ✓ Exact Razorpay match found (with tolerance)');
             matchFound = true;
             matchSource = 'Razorpay';
             matchDetails = exactRazorpayMatch;
             matchScore = 100;
             totalRazorpaySettled += depositAmount;
           } else {
-            // Try fuzzy match
-            const fuzzyResult = findFuzzyRazorpayMatch(bankTxn, depositAmount, parsedData.razorpay);
+            // ✅ NEW: Try amount-only match if UTR match failed
+            const amountOnlyMatch = parsedData.razorpay.find(rp => {
+              const netAmount = normalizeAmount(rp['Net Amount (INR)']);
+              const amountDiff = Math.abs(netAmount - depositAmount);
+              const percentDiff = (amountDiff / depositAmount) * 100;
+              
+              return (
+                rp['Status'] === 'captured' &&
+                percentDiff <= 3.0 && // Within 3%
+                amountDiff <= 50 // And within ₹50
+              );
+            });
             
-            if (fuzzyResult) {
-              console.log(`  ⚠️ Fuzzy Razorpay match found (${fuzzyResult.score}% confidence)`);
+            if (amountOnlyMatch) {
+              console.log('  ⚠️ Amount-based Razorpay match found (no UTR)');
               matchFound = true;
               matchSource = 'Razorpay';
-              matchDetails = fuzzyResult.match;
-              matchScore = fuzzyResult.score;
+              matchDetails = amountOnlyMatch;
+              matchScore = 85;
               matchType = 'fuzzy';
               fuzzyMatchCount++;
               totalRazorpaySettled += depositAmount;
             } else {
-              console.log('  ✗ No Razorpay match');
+              // Try existing fuzzy match
+              const fuzzyResult = findFuzzyRazorpayMatch(bankTxn, depositAmount, parsedData.razorpay);
+              
+              if (fuzzyResult) {
+                console.log(`  ⚠️ Fuzzy Razorpay match found (${fuzzyResult.score}% confidence)`);
+                matchFound = true;
+                matchSource = 'Razorpay';
+                matchDetails = fuzzyResult.match;
+                matchScore = fuzzyResult.score;
+                matchType = 'fuzzy';
+                fuzzyMatchCount++;
+                totalRazorpaySettled += depositAmount;
+              } else {
+                console.log('  ✗ No Razorpay match');
+              }
             }
           }
         }
@@ -484,19 +523,26 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
           const utr = extractUTR(refNo) || extractUTR(description);
           
           if (utr) {
-            // Try exact match first
+            // ✅ IMPROVED: Try exact match with better tolerance
             const exactUpiMatch = parsedData.directUpi.find(upi => {
               const upiAmount = normalizeAmount(upi['Amount (INR)']);
               const upiUTR = upi['UTR Number'];
+              
+              // ✅ NEW: Allow ±₹2 tolerance
+              const amountDiff = Math.abs(upiAmount - depositAmount);
+              const amountMatch = amountDiff <= 2.0;
+              
+              const utrMatch = (upiUTR === utr || refNo.includes(upiUTR));
+              
               return (
                 upi['Status'] === 'Success' &&
-                Math.abs(upiAmount - depositAmount) < 0.01 &&
-                (upiUTR === utr || refNo.includes(upiUTR))
+                amountMatch &&
+                utrMatch
               );
             });
 
             if (exactUpiMatch) {
-              console.log('  ✓ Exact UPI match found');
+              console.log('  ✓ Exact UPI match found (with tolerance)');
               matchFound = true;
               matchSource = 'Direct UPI';
               matchDetails = exactUpiMatch;
@@ -505,21 +551,45 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
             }
           }
           
-          // Try fuzzy match if no exact match
+          // ✅ NEW: Try amount-only match if UTR match failed
           if (!matchFound) {
-            const fuzzyResult = findFuzzyDirectUpiMatch(bankTxn, depositAmount, parsedData.directUpi);
+            const amountOnlyUpiMatch = parsedData.directUpi.find(upi => {
+              const upiAmount = normalizeAmount(upi['Amount (INR)']);
+              const amountDiff = Math.abs(upiAmount - depositAmount);
+              const percentDiff = (amountDiff / depositAmount) * 100;
+              
+              return (
+                upi['Status'] === 'Success' &&
+                percentDiff <= 3.0 && // Within 3%
+                amountDiff <= 50 // And within ₹50
+              );
+            });
             
-            if (fuzzyResult) {
-              console.log(`  ⚠️ Fuzzy UPI match found (${fuzzyResult.score}% confidence)`);
+            if (amountOnlyUpiMatch) {
+              console.log('  ⚠️ Amount-based UPI match found (no UTR)');
               matchFound = true;
               matchSource = 'Direct UPI';
-              matchDetails = fuzzyResult.match;
-              matchScore = fuzzyResult.score;
+              matchDetails = amountOnlyUpiMatch;
+              matchScore = 85;
               matchType = 'fuzzy';
               fuzzyMatchCount++;
               totalDirectUpi += depositAmount;
             } else {
-              console.log('  ✗ No UPI match');
+              // Try existing fuzzy match
+              const fuzzyResult = findFuzzyDirectUpiMatch(bankTxn, depositAmount, parsedData.directUpi);
+              
+              if (fuzzyResult) {
+                console.log(`  ⚠️ Fuzzy UPI match found (${fuzzyResult.score}% confidence)`);
+                matchFound = true;
+                matchSource = 'Direct UPI';
+                matchDetails = fuzzyResult.match;
+                matchScore = fuzzyResult.score;
+                matchType = 'fuzzy';
+                fuzzyMatchCount++;
+                totalDirectUpi += depositAmount;
+              } else {
+                console.log('  ✗ No UPI match');
+              }
             }
           }
         }
@@ -622,7 +692,7 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
     setMatchSuggestions(suggestions);
     console.log(`Generated suggestions for ${Object.keys(suggestions).length} unreconciled transactions`);
 
-    setReconciliationResults({
+    const results = {
       matched,
       unmatched,
       unreconciledBank,
@@ -639,8 +709,15 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
         exactMatchCount: matched.filter(m => m.matchType === 'exact').length,
         fuzzyMatchCount: fuzzyMatchCount
       }
-    });
+    };
 
+    // Store data for analyzer
+    localStorage.setItem('parsedBankData', JSON.stringify(parsedData.bank));
+    localStorage.setItem('parsedRazorpayData', JSON.stringify(parsedData.razorpay));
+    localStorage.setItem('parsedUpiData', JSON.stringify(parsedData.directUpi));
+    localStorage.setItem('reconciliationResults', JSON.stringify(results));
+
+    setReconciliationResults(results);
     setActiveTab('results');
     setLoading(false);
     
@@ -673,6 +750,181 @@ const generateAllSuggestions = (unreconciledBank, razorpayData, directUpiData) =
   }, 500);
 };
 
+
+const runAIMatching = async () => {
+  setAiProcessing(true);
+  
+  try {
+    // Get unmatched transactions
+    const unmatchedBank = reconciliationResults.unreconciledBank;
+    
+    // Call AI
+    const matches = await geminiService.findMatches(
+      unmatchedBank,
+      parsedData.razorpay,
+      parsedData.directUpi
+    );
+    
+    setAiMatches(matches);
+    
+    if (matches.length > 0) {
+      alert(`🎉 AI found ${matches.length} potential matches!\n\nScroll down to review them.`);
+    } else {
+      alert('🤔 AI couldn\'t find any confident matches.\n\nThese transactions may require manual review.');
+    }
+    
+  } catch (error) {
+    console.error('AI Matching Error:', error);
+    alert('❌ AI matching failed. Check console for details.');
+  }
+  
+  setAiProcessing(false);
+};
+
+const acceptAIMatch = (match, idx) => {
+  console.log('Accepting AI match:', match);
+  
+  // 1. Get the bank transaction
+  const bankIndex = parseInt(match.bankId);
+  const bankTxn = reconciliationResults.unreconciledBank[bankIndex];
+  
+  if (!bankTxn) {
+    alert('Error: Bank transaction not found');
+    return;
+  }
+  
+  // 2. Find the matched payment transaction - SMART DETECTION
+  let matchedTransaction = null;
+  let matchSource = null;
+  let searchIndex = -1;
+  
+  // Extract the index from matchedId (could be "razorpay_X" or "upi_X")
+  if (match.matchedId.startsWith('razorpay_')) {
+    searchIndex = parseInt(match.matchedId.replace('razorpay_', ''));
+    matchedTransaction = parsedData.razorpay[searchIndex];
+    matchSource = 'Razorpay';
+    console.log('Searching Razorpay at index:', searchIndex);
+    
+  } else if (match.matchedId.startsWith('upi_')) {
+    searchIndex = parseInt(match.matchedId.replace('upi_', ''));
+    matchedTransaction = parsedData.directUpi[searchIndex];
+    matchSource = 'Direct UPI';
+    console.log('Searching UPI at index:', searchIndex);
+  }
+  
+  // 3. If not found by index, try smart search by amount
+  if (!matchedTransaction) {
+    console.warn('Transaction not found by index, trying amount search...');
+    
+    const targetAmount = bankTxn.amount;
+    
+    // Try Razorpay first (most common for settlements)
+    matchedTransaction = parsedData.razorpay.find(rzp => {
+      const netAmount = parseFloat((rzp['Net Amount (INR)'] || '0').replace(/,/g, ''));
+      const amountDiff = Math.abs(netAmount - targetAmount);
+      const percentDiff = (amountDiff / targetAmount) * 100;
+      return rzp['Status'] === 'captured' && percentDiff <= 3;
+    });
+    
+    if (matchedTransaction) {
+      matchSource = 'Razorpay';
+      console.log('Found via Razorpay amount search');
+    } else {
+      // Try UPI
+      matchedTransaction = parsedData.directUpi.find(upi => {
+        const upiAmount = parseFloat((upi['Amount (INR)'] || '0').replace(/,/g, ''));
+        const amountDiff = Math.abs(upiAmount - targetAmount);
+        const percentDiff = (amountDiff / targetAmount) * 100;
+        return upi['Status'] === 'Success' && percentDiff <= 3;
+      });
+      
+      if (matchedTransaction) {
+        matchSource = 'Direct UPI';
+        console.log('Found via UPI amount search');
+      }
+    }
+  }
+  
+  if (!matchedTransaction) {
+    alert(
+      `⚠️ Could not find the matching transaction.\n\n` +
+      `Match ID: ${match.matchedId}\n` +
+      `Match Type: ${match.matchType}\n` +
+      `Bank Amount: ₹${bankTxn.amount}\n\n` +
+      `This might happen if:\n` +
+      `• The transaction was already matched\n` +
+      `• The index doesn't match the data\n` +
+      `• The transaction was filtered out\n\n` +
+      `Try clicking "Reject" and running AI matching again.`
+    );
+    
+    console.error('Match details:', match);
+    console.error('Available Razorpay:', parsedData.razorpay.length);
+    console.error('Available UPI:', parsedData.directUpi.length);
+    return;
+  }
+  
+  console.log('Found matching transaction:', matchedTransaction);
+  
+  // 4. Create the new matched record
+  const newMatch = {
+    bankTransaction: bankTxn.bankTransaction,
+    source: matchSource,
+    sourceTransaction: matchedTransaction,
+    amount: bankTxn.amount,
+    date: bankTxn.date,
+    refNo: bankTxn.bankTransaction['Ref No./Cheque No.'] || '',
+    isManual: false,
+    matchScore: match.confidence,
+    matchType: 'ai',
+    aiReasoning: match.reasoning
+  };
+  
+  // 5. Calculate updated stats
+  const newTotalMatched = parseFloat(reconciliationResults.summary.totalMatched) + bankTxn.amount;
+  const newMatchedCount = reconciliationResults.matched.length + 1;
+  const totalTransactions = newMatchedCount + reconciliationResults.unreconciledBank.length - 1;
+  const newMatchPercentage = ((newMatchedCount / totalTransactions) * 100).toFixed(1);
+  
+  // 6. Update reconciliation results
+  const updatedResults = {
+    ...reconciliationResults,
+    matched: [...reconciliationResults.matched, newMatch],
+    unreconciledBank: reconciliationResults.unreconciledBank.filter((_, i) => i !== bankIndex),
+    summary: {
+      ...reconciliationResults.summary,
+      matchedCount: newMatchedCount,
+      unreconciledBankCount: reconciliationResults.unreconciledBank.length - 1,
+      totalMatched: newTotalMatched.toFixed(2),
+      matchPercentage: newMatchPercentage,
+      totalRazorpaySettled: matchSource === 'Razorpay' 
+        ? (parseFloat(reconciliationResults.summary.totalRazorpaySettled) + bankTxn.amount).toFixed(2)
+        : reconciliationResults.summary.totalRazorpaySettled,
+      totalDirectUpi: matchSource === 'Direct UPI'
+        ? (parseFloat(reconciliationResults.summary.totalDirectUpi) + bankTxn.amount).toFixed(2)
+        : reconciliationResults.summary.totalDirectUpi
+    }
+  };
+  
+  // 7. Update state and storage
+  setReconciliationResults(updatedResults);
+  setAiMatches(prev => prev.filter((_, i) => i !== idx));
+  localStorage.setItem('reconciliationResults', JSON.stringify(updatedResults));
+  
+  // 8. Success message
+  alert(
+    `✅ Match Accepted Successfully!\n\n` +
+    `Bank: ₹${bankTxn.amount}\n` +
+    `Matched with: ${matchSource}\n` +
+    `Confidence: ${match.confidence}%\n\n` +
+    `📊 Updated Stats:\n` +
+    `Match Rate: ${newMatchPercentage}%\n` +
+    `Matched: ${newMatchedCount}\n` +
+    `Unreconciled: ${reconciliationResults.unreconciledBank.length - 1}`
+  );
+  
+  console.log('✅ Match accepted successfully:', newMatch);
+};
 /**
  * Accept a suggestion and create a manual match
  */
@@ -1661,6 +1913,14 @@ const rejectSuggestion = (txnKey, suggestionIndex) => {
               <span className="tab-badge red">{manualReviewQueue.length}</span>
             )}
           </button>
+
+          <button
+  onClick={() => setActiveTab('analyze')}
+  className={`tab ${activeTab === 'analyze' ? 'active' : ''}`}
+>
+  <AlertCircle className="tab-icon" />
+  Analyze Issues
+</button>
         </div>
       </div>
 
@@ -1944,6 +2204,51 @@ const rejectSuggestion = (txnKey, suggestionIndex) => {
 
         {activeTab === 'results' && reconciliationResults && (
   <div>
+  {reconciliationResults.unreconciledBank.length > 0 && (
+      <div className="ai-matching-section" style={{
+        background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+        borderRadius: '12px',
+        padding: '24px',
+        marginBottom: '24px',
+        color: 'white'
+      }}>
+        <h3 style={{ margin: '0 0 8px 0', fontSize: '20px' }}>
+          🤖 AI-Powered Matching
+        </h3>
+        <p style={{ margin: '0 0 16px 0', opacity: 0.9 }}>
+          Let AI analyze your {reconciliationResults.unreconciledBank.length} unmatched 
+          transactions and find potential matches
+        </p>
+        <button
+          onClick={runAIMatching}
+          disabled={aiProcessing}
+          style={{
+            background: 'white',
+            color: '#667eea',
+            border: 'none',
+            padding: '12px 24px',
+            borderRadius: '8px',
+            fontSize: '16px',
+            fontWeight: '600',
+            cursor: aiProcessing ? 'not-allowed' : 'pointer',
+            opacity: aiProcessing ? 0.6 : 1
+          }}
+        >
+          {aiProcessing ? '🔄 AI Analyzing...' : '🚀 Run AI Matching'}
+        </button>
+        
+        {aiMatches.length > 0 && (
+          <div style={{
+            background: 'rgba(255,255,255,0.2)',
+            borderRadius: '8px',
+            padding: '12px',
+            marginTop: '16px'
+          }}>
+            ✅ AI found {aiMatches.length} potential matches! Review them below.
+          </div>
+        )}
+      </div>
+    )}
     <div className="export-section">
       <h3 className="export-title">Export Reports</h3>
       <div className="export-buttons">
@@ -2043,6 +2348,19 @@ const rejectSuggestion = (txnKey, suggestionIndex) => {
             <span className="badge-label">Manual Matches</span>
           </div>
         </div>
+
+        <div className="badge-item ai-badge-item" style={{
+  background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+  color: 'white'
+}}>
+  <span className="badge-icon">🤖</span>
+  <div className="badge-info">
+    <span className="badge-count">
+      {reconciliationResults.matched.filter(m => m.matchType === 'ai').length || 0}
+    </span>
+    <span className="badge-label">AI Matches</span>
+  </div>
+</div>
       </div>
       
       {/* Warning for fuzzy matches */}
@@ -2204,6 +2522,142 @@ const rejectSuggestion = (txnKey, suggestionIndex) => {
           </div>
         );
       })}
+
+      {/* AI Match Suggestions */}
+{/* AI Match Suggestions - FIXED WITH SAFETY CHECKS */}
+{aiMatches && aiMatches.length > 0 && (
+  <div className="ai-suggestions-section" style={{
+    background: 'white',
+    borderRadius: '12px',
+    padding: '24px',
+    marginTop: '24px',
+    boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
+  }}>
+    <h3 style={{ color: '#667eea', marginTop: 0 }}>
+      🤖 AI Match Suggestions ({aiMatches.length})
+    </h3>
+    
+    {aiMatches.map((match, idx) => {
+      // Safety check - extract bank index from bankId
+      const bankIndex = parseInt(match.bankId);
+      
+      // Safely get the bank transaction
+      const bankTxn = reconciliationResults?.unreconciledBank?.[bankIndex];
+      
+      // Skip if transaction not found
+      if (!bankTxn) {
+        console.warn(`Bank transaction not found for index ${bankIndex}`);
+        return null;
+      }
+      
+      return (
+        <div key={idx} style={{
+          background: match.confidence >= 85 ? '#f0fdf4' : '#fffbeb',
+          border: `2px solid ${match.confidence >= 85 ? '#22c55e' : '#f59e0b'}`,
+          borderRadius: '8px',
+          padding: '16px',
+          marginBottom: '16px'
+        }}>
+          {/* Confidence Badge */}
+          <div style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: '12px'
+          }}>
+            <div style={{
+              background: match.confidence >= 85 ? '#22c55e' : '#f59e0b',
+              color: 'white',
+              padding: '4px 12px',
+              borderRadius: '12px',
+              fontSize: '14px',
+              fontWeight: '600'
+            }}>
+              {match.confidence}% Confidence
+            </div>
+            <div style={{ fontSize: '14px', color: '#6b7280' }}>
+              Match Type: {match.matchType === 'razorpay' ? '💳 Razorpay' : '📱 UPI'}
+            </div>
+          </div>
+          
+          {/* Transaction Details */}
+          <div style={{ marginBottom: '12px' }}>
+            <strong>Bank Transaction:</strong>
+            <div style={{ fontSize: '14px', color: '#6b7280', marginTop: '4px' }}>
+              ₹{bankTxn.amount} • {bankTxn.date} • {bankTxn.description}
+            </div>
+          </div>
+          
+          {/* AI Reasoning */}
+          <div style={{
+            background: 'white',
+            padding: '12px',
+            borderRadius: '6px',
+            marginBottom: '12px'
+          }}>
+            <strong style={{ fontSize: '14px' }}>💡 AI's Reasoning:</strong>
+            <p style={{ margin: '8px 0 0 0', fontSize: '14px', lineHeight: '1.6' }}>
+              {match.reasoning || 'No reasoning provided'}
+            </p>
+          </div>
+          
+          {/* Matching Factors */}
+          {match.factors && match.factors.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+              {match.factors.map((factor, i) => (
+                <span key={i} style={{
+                  background: '#e0e7ff',
+                  color: '#4f46e5',
+                  padding: '4px 8px',
+                  borderRadius: '4px',
+                  fontSize: '12px'
+                }}>
+                  {factor.replace(/_/g, ' ')}
+                </span>
+              ))}
+            </div>
+          )}
+          
+          {/* Action Buttons */}
+          <div style={{ display: 'flex', gap: '12px' }}>
+            <button
+  onClick={() => acceptAIMatch(match, idx)}
+  style={{
+    background: '#22c55e',
+    color: 'white',
+    border: 'none',
+    padding: '8px 16px',
+    borderRadius: '6px',
+    cursor: 'pointer',
+    fontSize: '14px',
+    fontWeight: '600'
+  }}
+>
+  ✅ Accept Match
+</button>
+            <button
+              onClick={() => {
+                setAiMatches(prev => prev.filter((_, i) => i !== idx));
+              }}
+              style={{
+                background: '#ef4444',
+                color: 'white',
+                border: 'none',
+                padding: '8px 16px',
+                borderRadius: '6px',
+                cursor: 'pointer',
+                fontSize: '14px',
+                fontWeight: '600'
+              }}
+            >
+              ❌ Reject
+            </button>
+          </div>
+        </div>
+      );
+    }).filter(Boolean)} {/* Remove null entries */}
+  </div>
+)}
     </div>
   )}
 </div>
@@ -2326,6 +2780,12 @@ const rejectSuggestion = (txnKey, suggestionIndex) => {
             )}
           </div>
         )}
+
+        {activeTab === 'analyze' && (
+  <div className="analyze-section">
+    <TestAnalyzer />
+  </div>
+)}
       </div>
 
       {showSaveModal && (
